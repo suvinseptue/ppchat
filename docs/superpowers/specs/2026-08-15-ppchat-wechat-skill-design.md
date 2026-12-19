@@ -26,7 +26,7 @@
 - 可以使用 `sudo`（读取进程内存通常需要）。
 - 可以要求运行时微信正在登录/运行。
 - 密钥希望「取一次、缓存复用」，尽量少折腾。
-- **尽量避免关闭 SIP**（研究确认可避免，见 §5）。
+- 尽量避免关闭 SIP。**禁止**对 `/Applications/WeChat.app` 做 ad-hoc 重签名；密钥抓取只用 `~/.ppchat/extract/` 下的临时副本，用完即删。
 
 ## 3. 架构总览（Approach A：脚本做提取，Agent 做分析）
 
@@ -113,21 +113,31 @@ WeChat 进程(运行中) ──key.py──> 缓存密钥映射 (~/.ppchat/keys.
 
 四个子问题：
 
-### 5.1 权限模型——为何能不关 SIP
+### 5.1 权限模型——正版微信永不重签
 
-常见的"关闭 SIP"是误导：SIP 只保护 Apple 系统进程，微信不是系统进程。真正阻止内存读取的是微信的 **Hardened Runtime**（本机已确认开启）——对启用 Hardened Runtime 的 App，即使 `sudo` 也会 `task_for_pid()` 失败。符合用户约束（可 sudo、不关 SIP）的做法是**一次性 ad-hoc 重签名**去掉 Hardened Runtime：
+常见的"关闭 SIP"是误导：SIP 只保护 Apple 系统进程，微信不是系统进程。真正阻止内存读取的是微信的 **Hardened Runtime**。符合用户约束（可 sudo、不关 SIP）的做法是：对**临时副本**做一次性 ad-hoc 重签名，**永远不改** `/Applications/WeChat.app`。
 
-```bash
-killall WeChat        # 必须先退出；运行中的二进制无法被重签名
-sudo codesign --force --deep --sign - /Applications/WeChat.app
-# 重新打开微信并登录
-```
+直接重签正版微信会剥掉 entitlements、换成 ad-hoc 身份，导致系统设置里权限开关开着、微信内仍报无权限（截图/屏幕录制/麦克风等）。这是错误做法。
 
-之后 `sudo` + `task_for_pid` 即可工作。需在文档中说明的注意点：
+正确流程（脚本：`tools/get_keys.sh`）：
 
-- 执行重签的 Terminal 需要「完全磁盘访问 (Full Disk Access)」。
-- 微信**自动更新后签名会被系统还原**，需重新执行此步。
-- `key.py` 需**检测** `task_for_pid` 失败并打印上述明确指引，而不是静默报错。
+1. **正版微信必须保持腾讯 Developer ID 签名。** 若已被 ad-hoc 过，先从 https://mac.weixin.qq.com/ 覆盖安装。聊天记录在 `~/Library/Containers/com.tencent.xinWeChat/`，重装 App 不会清聊天。
+2. `bash tools/get_keys.sh prepare` —— `ditto` 正版到 `~/.ppchat/extract/WeChat.app`（同 bundle id，才能读同一套加密库），**只对副本** `codesign --sign -`。
+3. 退出正版微信（同一容器不能双开）。lldb `ppc_waitfor` 只 attach 副本二进制；然后再 `open -n ~/.ppchat/extract/WeChat.app` 登录。
+4. 抓完密钥后立刻 `bash tools/get_keys.sh cleanup`：杀掉副本、删除 `~/.ppchat/extract/`、把 Launch Services 指回正版。不要把副本长期留在磁盘上（同 bundle id 会搞乱 TCC）。
+5. 密钥写入 `~/.ppchat/keys.json` 后，日常解密只读磁盘上的 `.db`，不再碰进程、不再重签名。
+
+守卫：
+
+- `prepare` 在正版不是腾讯签名时直接拒绝。
+- 任何 `codesign` 目标必须是 `~/.ppchat/extract/WeChat.app`；对 `/Applications/WeChat.app` 直接报错退出。
+- lldb / `find_keys_macos` 只认副本路径，不会 attach 正版进程。
+
+注意点：
+
+- 执行 Terminal 需要「完全磁盘访问 (Full Disk Access)」。
+- 微信自动更新只还原**正版**签名（我们本来就不改它）。只有 `keys.json` 丢失、换账号、或出现未加载过的新 DB 时，才再跑一遍 prepare → capture → cleanup。
+- `key.py` / `get_keys.sh status` 需能检测正版是否仍为腾讯签名，并打印上述指引。
 
 ### 5.2 密钥提取（主方案：内存扫描）
 
@@ -153,7 +163,7 @@ WeChat 4.x 图片以加密 `.dat` 存储，解码方案为 XOR / AES-V1 / AES-V2
 
 ### 5.6 兜底方案
 
-若内存扫描漏取：在 Apple 的 `CCKeyDerivationPBKDF`（微信用系统 CommonCrypto 做派生）设置 LLDB 断点，在派生发生时捕获密钥——跨版本更稳健，作为**文档化备份**，非默认路径。
+若内存扫描漏取：对**extract 副本**在 Apple 的 `CCKeyDerivationPBKDF` 设 LLDB 断点（`tools/lldb_capture.py` 的 `ppc_waitfor`），在派生发生时捕获密钥。lldb 拒绝 attach `/Applications/WeChat.app`。跨版本更稳健；4.1.x 上这是已验证路径。
 
 ### 5.7 待实现阶段验证的开放项
 

@@ -75,7 +75,7 @@ python tools/build_keymap.py %USERPROFILE%\.ppchat\candidates_windows.json
 
 输出 schema 见 `ppchat/app.py` 顶部 docstring。要点：
 - summary：`overview` + `topics[]`(title/detail/participants/message_ids) + `participants[]` + `todos[]`。
-- requirements：每条含 `title/detail/raised_by/status/message_ids/images[]`；`images` 关联截图（`message_id` + `src_ref`；`local_path` 需 `images.py` 提取后才有，当前为 null）。
+- requirements：每条含 `title/detail/raised_by/status/message_ids/images[]`；`images` 关联截图（`message_id` + `src_ref`）。优先读取导出目录下的 `bundle_path`，或查看本机 `local_path`。附件未关联时保留消息引用。
 
 参考产物：`out/富德系统支持/2026-08-17/`。一次性生成脚本示例：`tools/produce_20260817.py`。
 
@@ -111,6 +111,33 @@ python tools/build_keymap.py %USERPROFILE%\.ppchat\candidates_windows.json
 - 「从上一次需求分析之后再统计」→ 对照已有种类续跑，复用该行 `kind`。
 - 「从 8 月 20 日开始做事件复盘」→ 新种类 `事件复盘`，`since` 为那天 0 点。
 
+### 5. 需求同步 Linear（适用于任意群）
+
+把 `requirements.json` 里未完成的需求建成 Linear issue。群 → team / project 的对应关系先问用户（已知：`富德系统支持` → team `Ppfans_tech`，project `Shipping Container`）；状态 Backlog，不设优先级。
+
+**类型标签：每条必须且只能打一个 `Bug` / `Feature` / `Improvement`**，同时写进该条需求的 `"type"` 字段。按顺序判：
+
+1. **是否违背预期？** 预期 = PRD / 设计稿 / 已约定的行为，或常识上的正确（数据不丢、不报错、算得对）。现有功能表现与之不符 → `Bug`。修好后只是「回到本该的样子」，不新增能力。
+2. **这个能力以前有没有？** 完全没有、要新增场景 / 入口 / 流程 / 业务对象 / 数据维度 → `Feature`；已有且能用，只是要更好 → `Improvement`。
+3. **拿不准时看诉求本质**：纠正（系统错了）→ `Bug`；新增（以前解决不了）→ `Feature`；优化（能解决但效率 / 体验 / 性能 / 易用性不够）→ `Improvement`。
+
+一句话：**错了是 Bug，没有是 Feature，不够好是 Improvement。**
+
+边界：
+
+- 「设计如此，但用户觉得不合理」→ 不是 Bug。只改体验 → `Improvement`；要改业务规则本身 → `Feature`。
+- 文档没写、系统也没处理的边界情况：导致数据错误 / 崩溃 → `Bug`；只是体验差 → `Improvement`。
+- 在已有页面上加能力：引入新的交互流程或数据对象 → `Feature`；小调整（多一个筛选项、默认值、文案）→ `Improvement`。
+
+**附加标签**（可叠加在类型标签上）：`待商定`（方案未对齐，落地前要商定口径或规则）、`phase 2`（明确放到后续阶段）。
+
+同步规则：
+
+- 已带 `"linear": "<ID>"` 的需求跳过（幂等）。
+- 建之前先对该 project 已有 issue 查重：重复 → 在原 issue 下评论补充，不新建；原 issue 已 Canceled → 不重开，新建并 `relatedTo` 关联。
+- 建好后把 issue ID 写回该条需求的 `"linear"` 字段（重新 `save_requirements`）。
+- 有提出人截图的，作为附件挂到 issue 上。
+
 ## 本地 HTTP API（通用数据原语，只读，绑定 127.0.0.1）
 
 ```bash
@@ -118,10 +145,10 @@ python tools/build_keymap.py %USERPROFILE%\.ppchat\candidates_windows.json
 ```
 
 端点：`/groups`、`/contacts`、`/messages?chat=<wxid>&since=&until=&limit=&offset=`、
-`/messages/{id}`、`/messages/{id}/images`、`/health`。此层不含业务逻辑。
+`/messages/{id}`、`/messages/{id}/images`、`/images/{attachment_id}`、`/live/photos?chat=<wxid>`、`/health`。此层不含业务逻辑。
 
 ## 现状 / 未做
 
 - 分析位点已落地（`app.list_cursors` / `get_cursor` / `save_cursor` / `export_after`）。种类语义匹配由 agent 做，不在代码里。
-- 图片仅建了占位 `attachments` 行（`pending`），`.dat` 实体解密（`images.py`）**尚未实现**，故 `local_path=null`。
+- 入库、定时拉取和导出会补图：先解密微信 `msg/attach` 下的 `.dat`（图片密钥由 `kvcomm` 文件名推导，缓存在 `~/.ppchat/image_key.json`），再按 MD5 匹配本地可读图片。用 `./.venv/bin/python -m ppchat.image_sync` 回填历史附件，可加 `--source <原图目录>`。`error=thumbnail_only` 表示只有缩略图，原图要等用户在微信里打开后才会出现；`pending` 或 `failed` 时检查 `error`。
 - 语音转写、appmsg 细分、群内昵称解析：未做。

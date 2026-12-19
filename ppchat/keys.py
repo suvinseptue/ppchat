@@ -14,10 +14,11 @@ consume them uniformly.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 from . import config
-from .decrypt import KEY_SIZE, find_key_for_db, verify_key
+from .decrypt import KEY_SIZE, PAGE_SIZE, db_salt, find_key_for_db, verify_key, verify_key_page
 
 
 def load_candidates(candidates_path: Path) -> dict:
@@ -52,6 +53,7 @@ def load_all_candidates(paths: list[Path]) -> dict:
 def _key_from_windows(db: Path, salt: bytes, windows: list[dict]) -> str | None:
     """Slide a 32-byte enc_key across each ctx window for this db's salt."""
     salt_hex = salt.hex()
+    page1: bytes | None = None
     for w in windows:
         if w.get("salt", "").lower() != salt_hex:
             continue
@@ -59,9 +61,22 @@ def _key_from_windows(db: Path, salt: bytes, windows: list[dict]) -> str | None:
             ctx = bytes.fromhex(w.get("ctx", ""))
         except ValueError:
             continue
-        for off in range(0, max(0, len(ctx) - KEY_SIZE) + 1):
+        if page1 is None:
+            with open(db, "rb") as f:
+                page1 = f.read(PAGE_SIZE)
+            if len(page1) < PAGE_SIZE or page1[:16] != salt:
+                return None
+        last = max(0, len(ctx) - KEY_SIZE)
+        # WCDB codec fields are usually 8-byte aligned; try those first.
+        for off in range(0, last + 1, 8):
             enc_key = ctx[off:off + KEY_SIZE]
-            if verify_key(db, enc_key, salt):
+            if verify_key_page(page1, enc_key, salt):
+                return enc_key.hex() + salt_hex
+        for off in range(0, last + 1):
+            if off % 8 == 0:
+                continue
+            enc_key = ctx[off:off + KEY_SIZE]
+            if verify_key_page(page1, enc_key, salt):
                 return enc_key.hex() + salt_hex
     return None
 
@@ -95,8 +110,13 @@ def build_key_map(candidates: dict, account_dir: Path | None = None) -> dict[str
     pair_by_salt: dict[str, str] = {s.lower(): k.lower() for k, s in pairs}
 
     key_map: dict[str, str] = {}
-    for db in config.db_files(account_dir):
-        salt = db.read_bytes()[:16] if db.stat().st_size >= 16 else b""
+    dbs = config.db_files(account_dir)
+    for i, db in enumerate(dbs, 1):
+        print(f"[*] matching {i}/{len(dbs)} {db.name}", file=sys.stderr, flush=True)
+        try:
+            salt = db_salt(db) if db.stat().st_size >= 16 else b""
+        except OSError:
+            continue
         salt_hex = salt.hex()
         cand = None
         if salt_hex in pair_by_salt:

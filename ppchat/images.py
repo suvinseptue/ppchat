@@ -1,36 +1,24 @@
 """WeChat 4.x encrypted ``.dat`` image decode (XOR / AES-V1 / AES-V2).
 
-Three on-disk variants. Magic bytes, header offsets, and key features below
-are taken from community write-ups of WeChat 4.x (notably wechat-decrypt /
-ylytdeng). This machine is macOS and cannot open a live WeChat image cache,
-so every concrete constant is an assumption until a Windows 4.0 box confirms
-it.
+Three on-disk variants:
 
-1. **XOR** (legacy, ~pre-2025-07): no magic. The whole file is XOR'd with a
-   single byte. The key is usually recovered by XOR-ing the first bytes
-   against known image magics (JPEG ``FF D8 FF``, PNG ``89 50 4E 47``, …),
-   or by comparing two known images.
+1. **XOR** (legacy): no magic; the whole file is XOR'd with one byte, recovered
+   by matching the header against known image magics.
+2. **AES-V1**: magic ``07 08 56 31 08 07``; fixed key ``cfcd208495d565ef``.
+3. **AES-V2**: magic ``07 08 56 32 08 07``; per-account key, derived from the
+   ``kvcomm/key_<code>_*`` file name (see ``dat_images.resolve_image_key``).
 
-2. **AES-V1**: 6-byte magic ``07 08 56 31 08 07`` (``07 08 V1 08 07``).
-   AES-128-ECB + optional raw middle + XOR tail. Community reports a fixed
-   key ``cfcd208495d565ef`` (md5(``"0"``)[:16]).
-
-3. **AES-V2**: 6-byte magic ``07 08 56 32 08 07`` (``07 08 V2 08 07``).
-   Same layout as V1; the AES key is a 16-byte value from ``Weixin.exe``
-   process memory (not the SQLCipher DB key).
-
-V1/V2 layout assumed:
+V1/V2 layout:
 
     [6B magic] [u32le aes_size] [u32le xor_size] [1B pad]   # 15-byte header
     [aligned_aes_size AES-128-ECB] [raw unencrypted] [xor_size XOR]
 
-``aligned_aes_size`` is the PKCS7 ciphertext length of ``aes_size`` plaintext
-bytes (round up to 16; if already aligned, add a full extra 16-byte pad
-block). Cipher is AES-128-ECB.
+``aligned_aes_size`` is the PKCS7 ciphertext length of ``aes_size`` bytes.
 
-# REAL-MACHINE-VERIFY: magic, offsets 6/10/14/15, PKCS7 alignment,
-# AES-128-ECB, V1 fixed key, default XOR 0x88, JPEG-EOI XOR recovery,
-# and attach-dir path rules were not confirmed against a real ``.dat``.
+Verified on macOS WeChat 4.x (2026-12, ~13k images): the V2 magic, layout and
+AES-128-ECB, with xor tail key ``code & 0xff``. Plaintext is JPEG, PNG or wxgf
+(HEVC). V1 and legacy XOR were not seen on that machine.
+Locating files and choosing variants is in ``dat_images``.
 """
 from __future__ import annotations
 
@@ -41,8 +29,7 @@ from pathlib import Path
 
 from Crypto.Cipher import AES
 
-# REAL-MACHINE-VERIFY: 6-byte signatures from community (wechat-decrypt).
-# Most likely values: 07 08 'V1' 08 07 and 07 08 'V2' 08 07.
+# V2 verified on macOS 4.x; V1 from community write-ups (wechat-decrypt).
 AES_V1_MAGIC = b"\x07\x08V1\x08\x07"
 AES_V2_MAGIC = b"\x07\x08V2\x08\x07"
 
@@ -78,7 +65,7 @@ def detect_image_format(data: bytes) -> str:
     if data[:4] == b"II*\x00":
         return "tif"
     if data[:4] == b"wxgf":
-        # REAL-MACHINE-VERIFY: WeChat HEVC/wxgf container after decrypt.
+        # WeChat HEVC/wxgf container (verified on macOS 4.x).
         return "hevc"
     return "bin"
 
@@ -123,7 +110,7 @@ def decode_xor(data: bytes, xor_key: int) -> bytes:
 
 
 def _aligned_aes_size(aes_size: int) -> int:
-    # REAL-MACHINE-VERIFY: PKCS7 extra block when aes_size is already % 16 == 0.
+    # PKCS7 adds a full block when aes_size is already a multiple of 16.
     if aes_size % 16:
         return aes_size + (16 - aes_size % 16)
     return aes_size + 16
@@ -200,7 +187,10 @@ def decode_dat(
     """Decode any known variant. Returns ``(plaintext, format)`` e.g. ``jpg``."""
     variant = detect_variant(data)
     if variant == "xor":
-        key = xor_key if xor_key is not None else infer_xor_key(data)
+        # Legacy single-byte XOR files carry their own key; the V2 tail key
+        # passed by callers is only a fallback.
+        key = infer_xor_key(data)
+        key = key if key is not None else xor_key
         if key is None:
             raise ValueError("XOR key required and could not be inferred")
         plain = decode_xor(data, key)

@@ -59,10 +59,8 @@ def db_salt(db_path: Path) -> bytes:
         return f.read(SALT_SIZE)
 
 
-def verify_key(db_path: Path, enc_key: bytes, salt: bytes) -> bool:
-    """Verify enc_key/salt against page 1 of db_path via SQLCipher4 page HMAC."""
-    with open(db_path, "rb") as f:
-        page1 = f.read(PAGE_SIZE)
+def verify_key_page(page1: bytes, enc_key: bytes, salt: bytes) -> bool:
+    """HMAC-check enc_key against an already-read SQLCipher4 page 1."""
     if len(page1) < PAGE_SIZE:
         return False
     if page1[:SALT_SIZE] != salt:
@@ -77,6 +75,13 @@ def verify_key(db_path: Path, enc_key: bytes, salt: bytes) -> bool:
     msg = ciphertext + iv + struct.pack("<I", 1)  # page number starts at 1
     calc = hmac.new(mac_key, msg, hashlib.sha512).digest()
     return hmac.compare_digest(calc, stored_hmac)
+
+
+def verify_key(db_path: Path, enc_key: bytes, salt: bytes) -> bool:
+    """Verify enc_key/salt against page 1 of db_path via SQLCipher4 page HMAC."""
+    with open(db_path, "rb") as f:
+        page1 = f.read(PAGE_SIZE)
+    return verify_key_page(page1, enc_key, salt)
 
 
 def find_key_for_db(db_path: Path, candidates_hex: list[str]) -> str | None:

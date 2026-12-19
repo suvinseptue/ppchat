@@ -100,13 +100,71 @@ bash tools/get_keys.sh cleanup
 ./.venv/bin/python -c "from ppchat import parse; print(parse.ingest())"
 ```
 
+### 搜索会话（按名称 / wxid / 拼音）
+
+```bash
+./.venv/bin/python -m ppchat.search 富德                # 已入库的排前面，后面是微信里有但还没入库的
+./.venv/bin/python -m ppchat.search jzxzz --groups      # 拼音首字母，只看群
+./.venv/bin/python -m ppchat.search 张总 --store-only   # 只查已入库的（不解密微信库，更快）
+```
+
+页面顶部的搜索框同样可用，回车直接打开第一个结果。
+
+### 定时拉取某个群（每分钟）
+
+```bash
+./.venv/bin/python -m ppchat.watch 富德系统支持               # 群名 / 拼音（须唯一匹配）或 群wxid@chatroom
+./.venv/bin/python -m ppchat.watch 群wxid@chatroom --interval 30
+```
+
+每轮解密后增量写入 `~/.ppchat/ppchat.db`（重复的自动跳过），Ctrl-C 停止。单轮出错（例如微信正在写库）只记日志，下一轮重试。
+
+### 聊天图片
+
+已有环境先运行 `./.venv/bin/python -m pip install -r requirements.txt` 安装 Pillow。入库、定时拉取和导出会自动补图，顺序如下：
+
+1. **解密微信的 `.dat`**：按消息的 `packed_info_data` 找到 `msg/attach/<md5(会话)>/<月份>/Img/<hash>[_h|_t].dat` 并解密。优先使用与消息 XML md5 一致的原图，其次是高清图（`_h`）、普通图，最后才用缩略图（`_t`）。
+2. **按 MD5 匹配可读图片**：在本机目录中查找内容与消息 MD5 完全一致的图片，文件改名不影响匹配。
+
+结果统一保存到 `~/.ppchat/images/<sha256>.<ext>`，微信清理缓存后仍可查看。
+
+图片密钥不需要扫描微信内存。微信会在 `kvcomm` 目录留下 `key_<code>_*` 文件，按 `aes = md5(code + wxid)[:16]`、`xor = code & 0xff` 推导出候选密钥，用一个样本 `.dat` 能否解出有效图片来验证。验证通过后缓存到 `~/.ppchat/image_key.json`；缓存的密钥失效时会自动重新推导。也可以手工写入该文件来覆盖。此方法参考 [yichen-wechat-local-vault](https://github.com/mcncarl/yichen-skills/tree/main/yichen-wechat-local-vault)，已在 macOS 4.x 上验证；Windows 的 `kvcomm` 路径尚未实机验证。`tools/find_image_key_windows.py` 输出的 `image_key_windows.json` 只有 AES 候选、没有 XOR 值，不会被自动读取。确认后可手工写入 `image_key.json`，格式为 `{"aes_key": "...", "xor_key": <0-255>}`。
+
+只在微信里打开过的图片才有原图，未打开的只有缩略图。这类记录状态为 `extracted`、`error` 为 `thumbnail_only`。之后在微信里点开该图片，下次同步会自动替换为原图。
+
+```bash
+# 回填所有已入库的图片，可重复运行（先从 message_0.db 补齐 .dat 引用，加 --no-backfill 跳过）
+./.venv/bin/python -m ppchat.image_sync
+
+# 仅回填一个会话，同时查找另存的原图
+./.venv/bin/python -m ppchat.image_sync --chat '群wxid@chatroom' --source '/原图目录'
+```
+
+MD5 匹配默认查找 `~/.ppchat/images/` 和微信账号下 `temp/`、`cache/` 中的可读图片。支持 PNG、JPEG、GIF、WebP、BMP。很多图片解密后是 WXGF/HEVC 格式，需要安装 FFmpeg 并加入 PATH 才能预览和导出为 PNG。没有 FFmpeg 时会改用其他画质，都不可用时 `error` 为 `ffmpeg_required`。单个文件上限 64 MiB，像素上限 4000 万。
+
+输出中各字段含义：
+
+- `decrypted`：新解密的 `.dat`。
+- `linked`：按 MD5 新关联的图片。
+- `existing`：已有，包括仍在等原图的缩略图。
+- `pending`：本机没有对应文件。`error` 为 `image_key_unavailable` 表示推导不出图片密钥。
+- `failed`：缺少引用、文件损坏或格式无法读取。仅启动 HTTP 服务不会扫描本机文件。
+
+### 实时消息页面
+
+另开一个终端起 HTTP API，浏览器打开 <http://127.0.0.1:5030/>，选群后每 5 秒轮询新消息和待补图片。点击缩略图可放大，按 Esc 关闭。“历史图片”按时间倒序列出该会话所有已关联的图片。
+
+```bash
+./.venv/bin/python -m ppchat.api_http
+```
+
 ### 导出某群某天
 
 ```bash
 ./.venv/bin/python -c "from ppchat import app; b=app.export_day('群名','2026-08-17'); print(b['_bundle_dir'], b['message_count'])"
 ```
 
-生成 `out/<群名>/<日期>/messages.json`。
+生成 `out/<群名>/<日期>/messages.json`。按日和增量导出都会把可用图片放进同级 `images/` 目录。消息的 `images[]` 中保留本机路径 `local_path`，并提供相对路径 `bundle_path`、状态 `status` 和原因 `error`。旧导出包需要重新导出才会包含图片。
 
 ### 本地 HTTP API（只读，绑定 127.0.0.1）
 
@@ -114,7 +172,9 @@ bash tools/get_keys.sh cleanup
 ./.venv/bin/python -m ppchat.api_http
 ```
 
-打开 <http://127.0.0.1:5030/docs>。端点：`/groups`、`/contacts`、`/messages`、`/messages/{id}`、`/health`。
+打开 <http://127.0.0.1:5030/docs>。端点：`/groups`、`/contacts`、`/chats/search`、`/messages`（支持 `after_id`）、`/messages/{id}`、`/live/messages`、`/health`；`/` 是实时消息页面。
+
+用 `/messages/{id}/images` 查看附件状态，`/images/{attachment_id}` 读取大图，添加 `?thumb=true` 获取缩略图。`/live/photos?chat=<wxid>` 返回会话的历史图片列表。
 
 ### 汇总与需求
 

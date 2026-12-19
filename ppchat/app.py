@@ -58,7 +58,7 @@ import re
 import time
 from pathlib import Path
 
-from . import config, store
+from . import config, image_sync, store
 
 # ---- helpers to derive a human-readable line for non-text messages ----
 
@@ -92,7 +92,9 @@ def display_text(mtype: str, text: str | None, raw: str | None) -> str:
         return "[视频]"
     if mtype == "app":
         m = _TITLE_RE.search(content)
-        title = re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
+        title = m.group(1) if m else ""
+        title = title.replace("<![CDATA[", "").replace("]]>", "")
+        title = re.sub(r"\s+", " ", title).strip()
         return f"[引用/卡片] {title}" if title else "[引用/卡片]"
     if mtype == "system":
         m = _SYS_CONTENT_RE.search(content)
@@ -130,6 +132,46 @@ def bundle_dir(group_name: str, date_str: str) -> Path:
 
 # ---- export the analysis-ready bundle ----
 
+def _export_images(con, mid, directory):
+    images = []
+    for im in store.get_images(con, mid):
+        entry = {"message_id": mid, "src_ref": im["src_ref"], "local_path": im["local_path"],
+                 "status": im["status"], "error": im["error"], "bundle_path": None}
+        if im["status"] == "extracted":
+            try:
+                data, ext = image_sync.read_attachment(im)
+                relative = f"images/{im['id']}.{ext}"
+                dest = directory / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+                entry["bundle_path"] = relative
+            except image_sync.IMAGE_ERRORS:
+                entry.update(status="failed", error="image_export_failed", local_path=None)
+        images.append(entry)
+    return images
+
+
+def _export_messages(con, wxid, rows, directory):
+    ids = {r["id"] for r in rows if r["n_attachments"]}
+    if ids:
+        image_sync.sync(con, chat_wxid=wxid, message_ids=ids)
+    messages = []
+    pcount: dict[str, int] = {}
+    for r in rows:
+        imgs = _export_images(con, r["id"], directory) if r["n_attachments"] else []
+        messages.append({
+            "id": r["id"],
+            "ts": r["ts"],
+            "time": _dt.datetime.fromtimestamp(r["ts"]).strftime("%H:%M"),
+            "sender": r["sender_name"],
+            "type": r["type"],
+            "text": display_text(r["type"], r["text"], _msg_raw(con, r["id"])),
+            "images": imgs,
+        })
+        pcount[r["sender_name"]] = pcount.get(r["sender_name"], 0) + 1
+    return messages, pcount
+
+
 def export_day(group_query: str, date_str: str) -> dict:
     con = store.connect()
     try:
@@ -137,22 +179,8 @@ def export_day(group_query: str, date_str: str) -> dict:
         since, until = _day_bounds(date_str)
         rows = store.get_messages(con, wxid, since=since, until=until, limit=100000)
 
-        messages = []
-        pcount: dict[str, int] = {}
-        for r in rows:
-            imgs = store.get_images(con, r["id"]) if r["n_attachments"] else []
-            messages.append({
-                "id": r["id"],
-                "ts": r["ts"],
-                "time": _dt.datetime.fromtimestamp(r["ts"]).strftime("%H:%M"),
-                "sender": r["sender_name"],
-                "type": r["type"],
-                "text": display_text(r["type"], r["text"], _msg_raw(con, r["id"])),
-                "images": [{"message_id": r["id"], "src_ref": im["src_ref"],
-                            "local_path": im["local_path"]} for im in imgs],
-            })
-            pcount[r["sender_name"]] = pcount.get(r["sender_name"], 0) + 1
-
+        d = bundle_dir(name, date_str)
+        messages, pcount = _export_messages(con, wxid, rows, d)
         bundle = {
             "group": {"wxid": wxid, "name": name},
             "date": date_str,
@@ -161,7 +189,6 @@ def export_day(group_query: str, date_str: str) -> dict:
                              for k, v in sorted(pcount.items(), key=lambda x: -x[1])],
             "messages": messages,
         }
-        d = bundle_dir(name, date_str)
         d.mkdir(parents=True, exist_ok=True)
         (d / "messages.json").write_text(
             json.dumps(bundle, ensure_ascii=False, indent=2))
@@ -194,25 +221,12 @@ def export_after(group_query: str, after_message_id: int | None = None,
             con, wxid, since=since_used, until=until,
             after_sort_seq=after_seq, limit=100000,
         )
-        messages = []
-        pcount: dict[str, int] = {}
-        for r in rows:
-            imgs = store.get_images(con, r["id"]) if r["n_attachments"] else []
-            messages.append({
-                "id": r["id"],
-                "ts": r["ts"],
-                "time": _dt.datetime.fromtimestamp(r["ts"]).strftime("%H:%M"),
-                "sender": r["sender_name"],
-                "type": r["type"],
-                "text": display_text(r["type"], r["text"], _msg_raw(con, r["id"])),
-                "images": [{"message_id": r["id"], "src_ref": im["src_ref"],
-                            "local_path": im["local_path"]} for im in imgs],
-            })
-            pcount[r["sender_name"]] = pcount.get(r["sender_name"], 0) + 1
         if after_message_id is not None:
             stamp = str(after_message_id)
         else:
             stamp = _dt.datetime.fromtimestamp(since).strftime("%Y-%m-%d")
+        d = bundle_dir(name, f"since-{stamp}")
+        messages, pcount = _export_messages(con, wxid, rows, d)
         bundle = {
             "group": {"wxid": wxid, "name": name},
             "message_count": len(messages),
@@ -223,7 +237,6 @@ def export_after(group_query: str, after_message_id: int | None = None,
             "since": since,
             "until": until,
         }
-        d = bundle_dir(name, f"since-{stamp}")
         d.mkdir(parents=True, exist_ok=True)
         (d / "messages.json").write_text(
             json.dumps(bundle, ensure_ascii=False, indent=2))

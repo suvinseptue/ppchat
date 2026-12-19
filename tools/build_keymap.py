@@ -23,8 +23,10 @@ def main() -> int:
     print(f"[*] loaded: {len(candidates['literals'])} literal(s), "
           f"{len(candidates['windows'])} window(s), "
           f"{len(candidates['keys'])} raw key(s), "
-          f"{len(candidates['pairs'])} pair(s)")
+          f"{len(candidates['pairs'])} pair(s)", flush=True)
     all_dbs = config.db_files()
+    print(f"[*] matching keys for {len(all_dbs)} database(s) (HMAC, may take a minute)",
+          flush=True)
     key_map = build_key_map(candidates)
     print(f"[*] matched {len(key_map)}/{len(all_dbs)} databases:")
     for db in all_dbs:

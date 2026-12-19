@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>ppchat · 实时消息</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f5f5f5; --card:#fff; --muted:#888; --new:#fff7d6; --line:#e5e5e5; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#1b1b1b; --card:#262626; --muted:#999; --new:#4a4120; --line:#333; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background:var(--bg); }
+  header { position:sticky; top:0; z-index:1; display:flex; flex-wrap:wrap; gap:12px; align-items:center;
+           padding:10px 16px; background:var(--card); border-bottom:1px solid var(--line); }
+  header select { font:inherit; padding:4px 6px; max-width:40vw; }
+  header input { font:inherit; padding:4px 8px; width:220px; }
+  #status { color:var(--muted); font-size:12px; margin-left:auto; white-space:nowrap; }
+  #list { max-width:860px; margin:0 auto; padding:12px 16px 80px; }
+  .msg { background:var(--card); border-radius:8px; padding:8px 12px; margin:6px 0;
+         transition:background 3s; }
+  .msg.new { background:var(--new); }
+  .meta { color:var(--muted); font-size:12px; }
+  .meta b { color:inherit; font-weight:600; }
+  .body { white-space:pre-wrap; word-break:break-word; }
+  .body.nontext { color:var(--muted); }
+  .photo { display:block; padding:0; margin-top:6px; border:0; border-radius:6px;
+           background:var(--bg); overflow:hidden; cursor:zoom-in; max-width:100%; }
+  .photo img { display:block; max-width:min(320px, 100%); max-height:240px; }
+  #viewer { border:0; padding:0; background:transparent; color:white; max-width:96vw; }
+  #viewer::backdrop { background:rgb(0 0 0 / 85%); }
+  #viewer img { display:block; max-width:94vw; max-height:82vh; object-fit:contain; }
+  #viewer footer { display:flex; align-items:center; justify-content:center; gap:22px; padding:10px; }
+  #viewer a, #viewer button { color:inherit; font:inherit; cursor:pointer; }
+  #viewer button { border:1px solid #aaa; border-radius:6px; background:transparent; padding:4px 14px; }
+  #history { width:min(900px,94vw); max-height:86vh; padding:0; border:0; border-radius:12px; background:var(--card); }
+  #history::backdrop { background:rgb(0 0 0 / 50%); }
+  #history header { justify-content:space-between; }
+  header button { padding:5px 12px; border-radius:6px; background:var(--bg); color:inherit;
+                  border:1px solid var(--line); font:inherit; cursor:pointer; }
+  #photos { padding:16px; display:grid; gap:16px; grid-template-columns:repeat(auto-fill,minmax(min(180px,100%),1fr)); }
+  #photos .photo { width:100%; margin:0 0 6px; aspect-ratio:4/3; }
+  #photos img { width:100%; height:100%; max-height:none; max-width:none; object-fit:contain; }
+  #photos .meta { overflow-wrap:anywhere; }
+  #more { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); display:none;
+          padding:6px 14px; border-radius:16px; border:0; background:#07c160; color:#fff; cursor:pointer; }
+</style>
+</head>
+<body>
+<header>
+  <strong>ppchat</strong>
+  <input id="q" type="search" placeholder="搜索群/联系人：名称、wxid、拼音" autocomplete="off">
+  <select id="chat"></select>
+  <button id="open-history" disabled>历史图片</button>
+  <span id="status">加载中…</span>
+</header>
+<main id="list"></main>
+<dialog id="history" aria-labelledby="history-title">
+  <header><strong id="history-title">历史图片</strong><button autofocus>关闭</button></header>
+  <div id="photos"></div>
+</dialog>
+<dialog id="viewer" aria-label="查看图片">
+  <img alt="图片暂时无法加载">
+  <footer><a target="_blank" rel="noopener">打开大图</a><button autofocus>关闭</button></footer>
+</dialog>
+<button id="more">有新消息 ↓</button>
+<script>
+const POLL_MS = 5000;
+const $chat = document.getElementById('chat');
+const $q = document.getElementById('q');
+const $list = document.getElementById('list');
+const $status = document.getElementById('status');
+const $more = document.getElementById('more');
+let lastId = null, chat = null, timer = null, unseen = 0, generation = 0;
+
+const fmt = ts => new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false });
+const nearBottom = () => window.innerHeight + window.scrollY >= document.body.scrollHeight - 80;
+const viewer = document.getElementById('viewer');
+const gallery = document.getElementById('history');
+const photos = document.getElementById('photos');
+const openHistory = document.getElementById('open-history');
+gallery.querySelector('button').onclick = () => gallery.close();
+gallery.onclose = () => photos.replaceChildren();
+openHistory.onclick = async () => {
+  const current = generation;
+  const title = document.getElementById('history-title');
+  title.textContent = '历史图片';
+  photos.textContent = '加载中…';
+  gallery.showModal();
+  try {
+    const response = await fetch('/live/photos?' + new URLSearchParams({ chat }));
+    if (!response.ok) throw new Error(response.status);
+    const rows = await response.json();
+    if (!gallery.open || current !== generation) return;
+    title.textContent = '历史图片 · ' + rows.length + ' 张';
+    photos.textContent = rows.length ? '' : '本会话暂无已关联的图片';
+    for (const row of rows) {
+      const card = document.createElement('div');
+      const caption = document.createElement('div');
+      caption.className = 'meta';
+      caption.textContent = (row.sender_name || '未知') + ' · #' + row.message_id + '\n' + fmt(row.ts);
+      card.append(photoButton(row.url, () => {
+        card.replaceChildren('图片暂时无法加载', caption);
+      }), caption);
+      photos.append(card);
+    }
+    gallery.scrollTop = 0;
+  } catch {
+    photos.textContent = '图片列表加载失败，请重新打开';
+  }
+};
+viewer.querySelector('button').onclick = () => viewer.close();
+viewer.onclick = e => { if (e.target === viewer) viewer.close(); };
+viewer.onclose = () => viewer.querySelector('img').removeAttribute('src');
+
+function showImage(body, id, images) {
+  const image = images?.find(im => im.url);
+  if (!image) {
+    body.dataset.pending = id;
+    body.textContent = images?.some(im => im.status === 'failed')
+      ? '[图片] 暂时无法读取' : '[图片] 等待本地原图';
+    return;
+  }
+  delete body.dataset.pending;
+  body.replaceChildren(photoButton(image.url, () => {
+    body.dataset.pending = id;
+    body.textContent = '[图片] 暂时无法加载';
+  }));
+}
+
+function photoButton(url, onError) {
+  const button = document.createElement('button');
+  button.className = 'photo';
+  button.setAttribute('aria-label', '查看大图');
+  const thumb = document.createElement('img');
+  thumb.alt = '聊天图片';
+  thumb.loading = 'lazy';
+  thumb.onload = () => {
+    if ($list.contains(thumb) && window.innerHeight + window.scrollY >= document.body.scrollHeight - thumb.height - 80) {
+      window.scrollTo(0, document.body.scrollHeight);
+    }
+  };
+  thumb.onerror = onError;
+  thumb.src = url + '?thumb=true';
+  button.append(thumb);
+  button.onclick = () => {
+    viewer.querySelector('a').href = url;
+    viewer.querySelector('img').src = url;
+    viewer.showModal();
+  };
+  return button;
+}
+
+async function refreshImages() {
+  const pending = [...$list.querySelectorAll('[data-pending]')];
+  for (let i = 0; i < pending.length; i += 100) {
+    const batch = pending.slice(i, i + 100);
+    const query = new URLSearchParams(batch.map(el => ['ids', el.dataset.pending]));
+    const response = await fetch('/live/images?' + query);
+    if (!response.ok) continue;
+    const rows = await response.json();
+    for (const el of batch) {
+      const id = el.dataset.pending;
+      if (el.isConnected && id && rows[id]) showImage(el, id, rows[id]);
+    }
+  }
+}
+
+function render(m, isNew) {
+  const el = document.createElement('div');
+  el.className = 'msg' + (isNew ? ' new' : '');
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  const who = document.createElement('b');
+  who.textContent = m.sender_name || m.sender_wxid || '系统';
+  meta.append(who, ' · ' + fmt(m.ts) + ' · #' + m.id);
+  const body = document.createElement('div');
+  body.className = 'body' + (m.type === 'text' ? '' : ' nontext');
+  body.textContent = m.display ?? m.text ?? '';
+  if (m.type === 'image') showImage(body, m.id, m.images);
+  el.append(meta, body);
+  if (isNew) setTimeout(() => el.classList.remove('new'), 4000);
+  return el;
+}
+
+async function load(initial, current) {
+  const q = new URLSearchParams({ chat });
+  if (!initial) q.set('after_id', lastId ?? 0);
+  try {
+    const r = await fetch('/live/messages?' + q);
+    if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
+    const rows = await r.json();
+    if (generation !== current) return;          // switched group mid-request
+    const stick = initial || nearBottom();
+    if (rows.length) document.getElementById('empty-hint')?.remove();
+    for (const m of rows) {
+      $list.append(render(m, !initial));
+      lastId = Math.max(lastId ?? 0, m.id);
+    }
+    if (rows.length && !initial) {
+      if (stick) window.scrollTo(0, document.body.scrollHeight);
+      else { unseen += rows.length; $more.textContent = `有 ${unseen} 条新消息 ↓`; $more.style.display = 'block'; }
+      document.title = `(${rows.length}) ppchat · 实时消息`;
+    }
+    if (initial) window.scrollTo(0, document.body.scrollHeight);
+    if (initial && !rows.length) {
+      const hint = document.createElement('p');
+      hint.className = 'meta'; hint.id = 'empty-hint';
+      hint.textContent = `这个会话还没有消息入库。另开终端运行：./.venv/bin/python -m ppchat.watch ${chat}`;
+      $list.append(hint);
+    }
+    if (!initial) await refreshImages();
+    if (generation !== current) return;
+    $status.textContent = `${initial ? '已加载' : '新增 ' + rows.length + ' 条'} · ${new Date().toLocaleTimeString('zh-CN', { hour12: false })} 刷新 · 每 ${POLL_MS / 1000}s`;
+  } catch (e) {
+    if (generation !== current) return;
+    $status.textContent = '请求失败：' + e.message + '（重试中）';
+  }
+}
+
+function start(wxid) {
+  clearTimeout(timer);
+  const current = ++generation;
+  viewer.close();
+  gallery.close();
+  openHistory.disabled = false;
+  chat = wxid; lastId = null; unseen = 0;
+  $list.replaceChildren(); $more.style.display = 'none';
+  const u = new URL(location); u.searchParams.set('chat', wxid); history.replaceState(null, '', u);
+  async function poll(initial) {
+    await load(initial, current);
+    if (generation === current) timer = setTimeout(() => poll(false), POLL_MS);
+  }
+  poll(true);
+}
+
+$more.onclick = () => { window.scrollTo(0, document.body.scrollHeight); };
+window.addEventListener('scroll', () => {
+  if (nearBottom()) { unseen = 0; $more.style.display = 'none'; document.title = 'ppchat · 实时消息'; }
+});
+$chat.onchange = () => { if ($chat.value) start($chat.value); };
+
+const label = g => `${g.name || g.wxid}（${g.in_store === false ? '未入库' : g.message_count}）`;
+
+function fill(rows, placeholder) {
+  $chat.replaceChildren();
+  if (placeholder) $chat.add(new Option(placeholder, ''));
+  for (const g of rows) $chat.add(new Option(label(g), g.wxid));
+  // keep showing the chat we are watching if it is in the new list
+  if (chat && rows.some(g => g.wxid === chat)) $chat.value = chat;
+}
+
+async function loadGroups() {
+  fill(await (await fetch('/groups')).json());
+}
+
+let searchSeq = 0, searchTimer = null;
+async function runSearch() {
+  const q = $q.value.trim();
+  const seq = ++searchSeq;
+  if (!q) { await loadGroups(); return; }
+  try {
+    const r = await fetch('/chats/search?' + new URLSearchParams({ q, wechat: 'true', limit: 100 }));
+    if (!r.ok) throw new Error((await r.json()).detail || r.status);
+    const rows = await r.json();
+    if (seq !== searchSeq) return;                 // a newer keystroke won
+    fill(rows, rows.length ? `— ${rows.length} 个结果，请选择 —` : '— 无匹配 —');
+  } catch (e) {
+    $status.textContent = '搜索失败：' + e.message;
+  }
+}
+$q.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 300); });
+$q.addEventListener('keydown', async e => {
+  if (e.key !== 'Enter') return;
+  clearTimeout(searchTimer); await runSearch();
+  const first = [...$chat.options].find(o => o.value);
+  if (first) { $chat.value = first.value; start(first.value); }
+});
+
+(async () => {
+  await loadGroups();
+  const want = new URLSearchParams(location.search).get('chat');
+  if (want) {
+    if (![...$chat.options].some(o => o.value === want)) $chat.add(new Option(want, want));
+    $chat.value = want;
+  }
+  if ($chat.value) start($chat.value); else $status.textContent = '库里还没有群，先跑 python -m ppchat.watch <群>';
+})();
+</script>
+</body>
+</html>

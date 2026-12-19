@@ -17,7 +17,7 @@ from pathlib import Path
 
 import zstandard
 
-from . import config, store
+from . import dat_images, image_sync, store
 from .decrypt import decrypt_db
 from .keys import load_key_map
 
@@ -73,6 +73,52 @@ def _decrypt_to_temp(db_name: str, key_map: dict, tmpdir: Path) -> Path:
     out = tmpdir / db_name
     decrypt_db(src, key_map[str(src)], out)
     return out
+
+
+def _fill_dat_refs(con, mdb, chat_id: int, tbl: str) -> int:
+    """Copy each image's .dat hash (packed_info_data) onto attachments lacking one.
+
+    Also backfills rows ingested before ``dat_ref`` existed.
+    """
+    cols = {r[1] for r in mdb.execute(f"PRAGMA table_info({tbl})")}
+    if "packed_info_data" not in cols:
+        return 0
+    need = con.execute(
+        "SELECT a.id, m.src_local_id FROM attachments a JOIN messages m ON m.id=a.message_id "
+        "WHERE m.chat_id=? AND a.kind='image' AND a.dat_ref IS NULL "
+        "AND m.src_local_id IS NOT NULL", (chat_id,)).fetchall()
+    if not need:
+        return 0
+    packed = dict(mdb.execute(f"SELECT local_id, packed_info_data FROM {tbl} WHERE local_type=3"))
+    updates = [(h, aid) for aid, lid in need if (h := dat_images.packed_hash(packed.get(lid)))]
+    con.executemany("UPDATE attachments SET dat_ref=? WHERE id=?", updates)
+    return len(updates)
+
+
+def backfill_dat_refs(con, chat_wxid: str | None = None) -> int:
+    """Fill ``attachments.dat_ref`` for chats already in the store (no new messages)."""
+    key_map = load_key_map()
+    if not key_map:
+        raise RuntimeError("no key map; run tools/build_keymap.py first")
+    sql, args = "SELECT id, wxid FROM chats", []
+    if chat_wxid:
+        sql += " WHERE wxid=?"
+        args.append(chat_wxid)
+    chats = con.execute(sql, args).fetchall()
+    filled = 0
+    with tempfile.TemporaryDirectory(prefix="ppchat_") as td:
+        mdb = sqlite3.connect(_decrypt_to_temp("message_0.db", key_map, Path(td)))
+        try:
+            tables = {r[0] for r in mdb.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'")}
+            for chat_id, wxid in chats:
+                tbl = "Msg_" + hashlib.md5(wxid.encode()).hexdigest()
+                if tbl in tables:
+                    filled += _fill_dat_refs(con, mdb, chat_id, tbl)
+        finally:
+            mdb.close()
+    con.commit()
+    return filled
 
 
 def ingest(chat_wxid: str | None = None, account_dir: Path | None = None) -> dict:
@@ -167,9 +213,13 @@ def ingest(chat_wxid: str | None = None, account_dir: Path | None = None) -> dic
                     if mtype == "image":
                         md5 = _MD5_RE.search(content_s)
                         store.add_attachment(con, mid, "image", md5.group(1) if md5 else None)
+            _fill_dat_refs(con, mdb, chat_id, tbl)
 
         cdb.close()
         mdb.close()
         con.commit()
-    con.close()
+    try:
+        summary["images"] = image_sync.sync(con, chat_wxid=chat_wxid, account_dir=account_dir)
+    finally:
+        con.close()
     return summary
